@@ -1,0 +1,411 @@
+---
+title: "Delivering on the Promise"
+author: "Patrick Lutz"
+date: "`r format(Sys.Date(), '%B %d, %Y')`"
+output:
+  word_document:
+    toc: true
+  html_document:
+    toc: true
+    toc_float: true
+    theme: flatly
+subtitle: "Olist Brazilian E-Commerce Marketplace — Final Project"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,       # show the code alongside each chart
+  warning = FALSE,
+  message = FALSE,
+  fig.width = 8,
+  fig.height = 5.5
+)
+```
+
+# 0. Setup
+
+```{r libraries}
+rm(list = ls())  #Clear the working environment
+#install.packages(c("tidyverse", "lubridate", "scales", "patchwork", "sf", "geobr"))
+#install.packages("ggrepel")
+library(tidyverse)
+library(lubridate)
+library(scales)
+library(patchwork)
+library(sf)
+library(geobr)
+```
+
+
+```{r theme}
+theme_set(
+  theme_minimal(base_size = 12) +
+    theme(
+      plot.title = element_text(face = "bold", size = 14),
+      plot.subtitle = element_text(color = "grey40"),
+      panel.grid.minor = element_blank(),
+      legend.position = "bottom"
+    )
+)
+```
+
+# 1. Import
+
+```{r import}
+orders       <- read.csv("olist_orders_dataset.csv")
+order_items  <- read_csv("olist_order_items_dataset.csv")
+payments     <- read_csv("olist_order_payments_dataset.csv")
+reviews      <- read_csv("olist_order_reviews_dataset.csv")
+customers    <- read_csv("olist_customers_dataset.csv")
+sellers      <- read_csv("olist_sellers_dataset.csv")
+products     <- read_csv("olist_products_dataset.csv")
+geoloc       <- read_csv("olist_geolocation_dataset.csv")
+cat_xlate    <- read_csv("product_category_name_translation.csv")
+```
+
+# 2. Clean + Join
+
+### Orders: parse timestamps, keep delivered orders for delivery-time math
+
+```{r clean-orders}
+orders_clean <- orders %>%
+  mutate(
+    order_purchase_timestamp      = ymd_hms(order_purchase_timestamp),
+    order_approved_at             = ymd_hms(order_approved_at),
+    order_delivered_carrier_date  = ymd_hms(order_delivered_carrier_date),
+    order_delivered_customer_date = ymd_hms(order_delivered_customer_date),
+    order_estimated_delivery_date = ymd_hms(order_estimated_delivery_date),
+    order_month = as_date(floor_date(order_purchase_timestamp, "month"))  # Date (not date-time) so scale_x_date() in viz4 works
+  )
+```
+
+### Products: fix the misspelled column, patch missing category
+
+```{r clean-products}
+products_clean <- products %>%
+  rename(product_name_length = product_name_lenght,
+         product_description_length = product_description_lenght) %>%
+  left_join(cat_xlate, by = "product_category_name") %>%
+  mutate(
+    product_category_name_english = coalesce(product_category_name_english, "unknown")
+  )
+```
+
+### Order items: one row per item; aggregate to order level for price/freight
+
+```{r clean-items}
+order_items_agg <- order_items %>%
+  group_by(order_id) %>%
+  summarise(
+    item_count    = n(),
+    order_price   = sum(price, na.rm = TRUE),
+    order_freight = sum(freight_value, na.rm = TRUE),
+    # take the first product/seller for category-level joins (most orders = 1 item)
+    product_id = first(product_id),
+    seller_id  = first(seller_id),
+    .groups = "drop"
+  )
+```
+
+### Master order-level table
+
+```{r master-join}
+orders_master <- orders_clean %>%
+  inner_join(order_items_agg, by = "order_id") %>%
+  left_join(customers, by = "customer_id") %>%
+  left_join(sellers, by = "seller_id") %>%
+  left_join(products_clean, by = "product_id") %>%
+  left_join(
+    reviews %>%
+      group_by(order_id) %>%
+      summarise(review_score = mean(review_score, na.rm = TRUE), .groups = "drop"),
+    by = "order_id"
+  )
+```
+
+# 3. Calculated Fields
+
+```{r calc-fields}
+orders_analysis <- orders_master %>%
+  filter(order_status == "delivered",
+         !is.na(order_delivered_customer_date),
+         !is.na(order_estimated_delivery_date)) %>%
+  mutate(
+    delivery_days = as.numeric(difftime(order_delivered_customer_date,
+                                         order_purchase_timestamp, units = "days")),
+    delay_days = as.numeric(difftime(order_delivered_customer_date,
+                                      order_estimated_delivery_date, units = "days")),
+    delay_bucket = case_when(
+      delay_days < -2  ~ "Early",
+      delay_days <= 0  ~ "On time",
+      TRUE             ~ "Late"
+    ) %>% factor(levels = c("Early", "On time", "Late")),
+    freight_to_price_ratio = order_freight / pmax(order_price, 1),
+    revenue = order_price
+  ) %>%
+  # restrict trend-sensitive work to the complete-data window
+  filter(order_purchase_timestamp >= ymd("2017-01-01"),
+         order_purchase_timestamp <= ymd("2018-08-31"))
+```
+
+```{r sanity-check}
+orders_analysis %>% count(delay_bucket)
+summary(orders_analysis$delivery_days)
+```
+
+# 4. Visualization 1 — Review Score by Delivery Delay Bucket
+
+```{r viz1}
+viz1_data <- orders_analysis %>%
+  filter(!is.na(review_score)) %>%
+  group_by(delay_bucket) %>%
+  summarise(
+    mean_score = mean(review_score),
+    se = sd(review_score) / sqrt(n()),
+    n = n(),
+    .groups = "drop"
+  )
+
+viz1 <- ggplot(viz1_data, aes(x = delay_bucket, y = mean_score, fill = delay_bucket)) +
+  geom_col(width = 0.6) +
+  geom_errorbar(aes(ymin = mean_score - 1.96 * se, ymax = mean_score + 1.96 * se),
+                width = 0.15) +
+  scale_fill_manual(values = c("Early" = "#2E7D32", "On time" = "#1565C0", "Late" = "#C62828"),
+                     guide = "none") +
+  coord_cartesian(ylim = c(1, 5)) +
+  labs(
+    title = "Late Deliveries Drive Down Review Scores",
+    subtitle = "Mean review score by delivery delay bucket (95% CI)",
+    x = NULL, y = "Mean review score (1-5)"
+  )
+
+viz1
+ggsave("viz1_delay_bucket_scores.png", viz1, width = 8, height = 5, dpi = 300, bg = "white")
+```
+
+
+# 5. Visualization 2 — Delivery Days vs. Delay-Against-Estimate
+
+```{r viz2}
+viz2_data <- orders_analysis %>%
+  filter(!is.na(review_score), delivery_days >= 0, delivery_days <= 60,
+         delay_days >= -30, delay_days <= 30) %>%
+  mutate(
+    delivery_bin = cut(delivery_days, breaks = seq(0, 60, by = 5), include.lowest = TRUE),
+    delay_bin    = cut(delay_days, breaks = seq(-30, 30, by = 5), include.lowest = TRUE)
+  ) %>%
+  group_by(delivery_bin, delay_bin) %>%
+  summarise(mean_score = mean(review_score), n = n(), .groups = "drop") %>%
+  filter(n >= 5)  # drop sparse bins so color isn't driven by 1-2 orders
+
+viz2 <- ggplot(viz2_data, aes(x = delay_bin, y = delivery_bin, fill = mean_score)) +
+  geom_tile() +
+  scale_fill_gradient2(low = "#C62828", mid = "#FFF9C4", high = "#2E7D32", midpoint = 3.5) +
+  labs(
+    title = "Promise Accuracy vs. Raw Speed",
+    subtitle = "Mean review score by delivery speed (y) and delay vs. estimate (x)",
+    x = "Days vs. estimate (negative = early)", y = "Total delivery days", fill = "Mean\nscore"
+  ) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+viz2
+ggsave("viz2_delay_heatmap.png", viz2, width = 9, height = 6, dpi = 300, bg = "white")
+```
+
+
+# 6. Visualization 3 — Late-Delivery Rate by State
+
+```{r viz3}
+state_stats <- orders_analysis %>%
+  group_by(customer_state) %>%
+  summarise(
+    late_rate = mean(delay_bucket == "Late"),
+    n_orders = n(),
+    .groups = "drop"
+  ) %>%
+  filter(n_orders >= 30)  # drop states with too few orders to be meaningful
+
+brazil_states <- read_state(year = 2020, showProgress = FALSE)
+
+map_data <- brazil_states %>%
+  left_join(state_stats, by = c("abbrev_state" = "customer_state"))
+
+viz3 <- ggplot(map_data) +
+  geom_sf(aes(fill = late_rate), color = "white", size = 0.2) +
+  geom_sf_text(
+    aes(label = abbrev_state),
+    size = 2.5,
+    color = "grey20",
+    fun.geometry = sf::st_point_on_surface   # keeps each label inside its state
+  ) +
+  scale_fill_gradient(low = "#E8F5E9", high = "#C62828", labels = percent,
+                      na.value = "grey90") +
+  labs(
+    title = "Late-Delivery Rate by State",
+    subtitle = "Share of orders delivered after the estimated date",
+    fill = "Late rate"
+  ) +
+  theme_void() +
+  theme(plot.title = element_text(face = "bold", size = 14, hjust = 0.5),
+        plot.subtitle = element_text(color = "grey40", hjust = 0.5),
+        legend.position = "right")
+
+viz3
+ggsave("viz3_state_choropleth.png", viz3, width = 8, height = 7, dpi = 300, bg = "white")
+```
+
+
+# 7. Visualization 4 — Monthly Orders and Revenue
+
+```{r viz4}
+monthly <- orders_analysis %>%
+  group_by(order_month) %>%
+  summarise(n_orders = n(), total_revenue = sum(revenue), .groups = "drop")
+
+p_orders <- ggplot(monthly, aes(order_month, n_orders)) +
+  geom_line(color = "#1565C0", linewidth = 1) +
+  geom_point(color = "#1565C0") +
+  labs(title = "Monthly Orders and Revenue", subtitle = NULL,
+       x = NULL, y = "Orders") +
+  scale_x_date(date_labels = "%b %Y", date_breaks = "3 months")
+
+p_revenue <- ggplot(monthly, aes(order_month, total_revenue)) +
+  geom_line(color = "#2E7D32", linewidth = 1) +
+  geom_point(color = "#2E7D32") +
+  labs(x = "Month", y = "Revenue (R$)") +
+  scale_y_continuous(labels = label_dollar(prefix = "R$")) +
+  scale_x_date(date_labels = "%b %Y", date_breaks = "3 months")
+
+viz4 <- p_orders / p_revenue  # patchwork: stacked panels, shared x-axis, no dual axis
+viz4
+ggsave("viz4_monthly_orders_revenue.png", viz4, width = 9, height = 7, dpi = 300, bg = "white")
+```
+
+# 8. Visualization 5 — Revenue vs. Mean Review Score by Category
+
+```{r viz5, fig.width = 9, fig.height = 6}
+category_stats <- orders_analysis %>%
+  filter(!is.na(review_score)) %>%
+  group_by(product_category_name_english) %>%
+  summarise(
+    total_revenue = sum(revenue),
+    mean_score = mean(review_score),
+    n_orders = n(),
+    .groups = "drop"
+  ) %>%
+  filter(n_orders >= 30) %>%          # drop tiny categories
+  slice_max(total_revenue, n = 20)    # top 20 categories by revenue, for legibility
+
+# Flag "crowded" categories: bubble centre within R$50k of revenue AND 0.05 stars of
+# another top-20 category. Their labels can't sit beside their own bubble, so they get
+# a leader line; everyone else is labeled directly with no line.
+category_stats <- category_stats %>%
+  mutate(
+    crowded = map_lgl(seq_len(n()), function(i)
+      any(abs(total_revenue[-i] - total_revenue[i]) < 50000 &
+          abs(mean_score[-i]    - mean_score[i])    < 0.05)),
+    leader_color = if_else(crowded, "grey40", NA_character_)
+  )
+
+viz5 <- ggplot(category_stats, aes(x = total_revenue, y = mean_score, size = n_orders)) +
+  geom_point(alpha = 0.6, color = "#1565C0") +
+  ggrepel::geom_text_repel(
+    aes(label = product_category_name_english, segment.colour = leader_color),
+    size = 3,
+    show.legend = FALSE,      # keeps the "a" text glyph out of the Orders legend
+    max.overlaps = 20,        # allow all 20 labels to be placed
+    min.segment.length = 0,   # every crowded label gets a leader line...
+    segment.size = 0.3,       # ...drawn thin and grey so it can't be mistaken for data
+    seed = 5150               # fixed seed: same label layout every knit
+  ) +
+  scale_size_continuous(range = c(3, 16), labels = comma) +
+  scale_x_continuous(labels = label_dollar(prefix = "R$", scale = 1e-3, suffix = "k"),
+                     expand = expansion(mult = c(0.05, 0.08))) +   # room for the R$1,250k tick label
+  labs(
+    title = "Revenue Doesn't Guarantee Satisfaction",
+    subtitle = "Top 20 categories by revenue: revenue vs. mean review score (bubble = order count)",
+    x = "Total revenue", y = "Mean review score", size = "Orders",
+    caption = "Grey lines link a label to its bubble where the label had to be moved to avoid overlap; they carry no data."
+  )
+
+viz5
+ggsave("viz5_category_bubble.png", viz5, width = 9, height = 6, dpi = 300, bg = "white")
+```
+
+### What are the straight lines in the bubble plot?
+
+*Response to Milestone 2 feedback: "I noticed that there are multiple straight lines in your bubble plot. What are they and how to interpret them?"*
+
+The straight lines are **label leader lines** drawn by `ggrepel::geom_text_repel()`, not data. When a category's bubble sits too close to its neighbors, ggrepel pushes the text label to open space and draws a line from the label back to the bubble it names. They should be read as "this label belongs to that bubble" and nothing more: a line's length, angle and direction carry no information about revenue, satisfaction or order volume.
+
+They appear because several categories sit almost on top of each other. The table below lists the categories flagged as crowded, whose bubble is within R$50k of revenue and 0.05 stars of another top-20 category. The tightest cluster is in the top-left corner: five categories (small appliances, musical instruments, computers, pet shop, stationery) fall within about R$42k of revenue, roughly 4% of the x-axis, and 0.06 stars of each other.
+
+In the Milestone 2 version, the lines were the default black and appeared only on whichever labels ggrepel happened to move. That depends on the image size and on a random starting layout, which is why the lines differed between the knitted document and the saved PNG. The revised chart makes them deliberate: every crowded label gets a thin grey leader, no other label gets one, a fixed seed keeps the layout the same every knit, and a caption explains them on the chart itself.
+
+```{r viz5-crowded}
+category_stats %>%
+  filter(crowded) %>%
+  arrange(total_revenue) %>%
+  transmute(category = product_category_name_english,
+            revenue_k = round(total_revenue / 1000, 1),
+            mean_score = round(mean_score, 2),
+            orders = n_orders)
+
+# The top-left cluster: how much of the x-axis does it occupy?
+top_left <- category_stats %>% filter(total_revenue < 230000)
+c(revenue_span_k = round(diff(range(top_left$total_revenue)) / 1000, 1),
+  share_of_x_range = round(diff(range(top_left$total_revenue)) /
+                             diff(range(category_stats$total_revenue)), 3),
+  score_span = round(diff(range(top_left$mean_score)), 2))
+```
+
+# 9. Key Numbers Cited in the Report
+
+```{r key-numbers}
+# Analysis table and review coverage
+c(orders = nrow(orders_analysis),
+  with_reviews = sum(!is.na(orders_analysis$review_score)))
+
+# Viz 1: bucket shares, mean score, one-star share
+orders_analysis %>%
+  count(delay_bucket) %>%
+  mutate(share = round(n / sum(n), 3))
+orders_analysis %>%
+  filter(!is.na(review_score)) %>%
+  group_by(delay_bucket) %>%
+  summarise(mean_score = round(mean(review_score), 2),
+            one_star = round(mean(review_score == 1), 3),
+            five_star = round(mean(review_score == 5), 3), .groups = "drop")
+median(orders_analysis$delay_days)      # median days vs. estimate (negative = early)
+
+# Viz 2: speed effect among orders that were not late
+orders_analysis %>%
+  filter(!is.na(review_score), delay_bucket != "Late") %>%
+  summarise(within_5_days = round(mean(review_score[delivery_days <= 5]), 2),
+            days_30_to_60 = round(mean(review_score[delivery_days > 30 & delivery_days <= 60]), 2))
+
+# Viz 3: late rate and median delivery days by state
+orders_analysis %>%
+  group_by(customer_state) %>%
+  summarise(late_rate = round(mean(delay_bucket == "Late"), 3),
+            median_days = round(median(delivery_days), 1),
+            n_orders = n(), .groups = "drop") %>%
+  arrange(desc(late_rate)) %>%
+  print(n = 27)
+
+# Viz 4: monthly orders, revenue and late rate
+orders_analysis %>%
+  group_by(order_month) %>%
+  summarise(n_orders = n(),
+            revenue_k = round(sum(revenue) / 1000),
+            late_rate = round(mean(delay_bucket == "Late"), 3), .groups = "drop") %>%
+  print(n = 20)
+
+# Viz 5: top 20 categories
+category_stats %>%
+  arrange(desc(total_revenue)) %>%
+  transmute(category = product_category_name_english,
+            revenue_k = round(total_revenue / 1000), mean_score = round(mean_score, 2),
+            orders = n_orders) %>%
+  print(n = 20)
+```
