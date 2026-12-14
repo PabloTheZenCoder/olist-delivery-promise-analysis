@@ -1,0 +1,9 @@
+# Raw Olist CSV files — download from Kaggle
+*.csv
+
+# R session and project artifacts
+.Rhistory
+.RData
+.Ruserdata
+.Rproj.user/
+*.Rproj
